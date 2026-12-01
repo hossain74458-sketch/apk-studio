@@ -1,0 +1,75 @@
+name: build
+on:
+  workflow_dispatch:
+    inputs:
+      id: { required: true }
+      name: { required: true }
+      pkg: { required: true }
+permissions:
+  contents: write
+env:
+  ID: ${{ inputs.id }}
+  NAME: ${{ inputs.name }}
+  PKG: ${{ inputs.pkg }}
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: uploads }
+      - name: Prepare
+        run: |
+          mkdir -p /tmp/p && unzip -q "$GITHUB_WORKSPACE/jobs/$ID.zip" -d /tmp/p
+          cd /tmp/p; rm -rf __MACOSX
+          while [ "$(ls -A | wc -l)" -eq 1 ] && [ -d "$(ls -A | head -1)" ]; do cd "$(ls -A | head -1)"; done
+          echo "ROOT=$PWD" >> "$GITHUB_ENV"
+          if [ -f pubspec.yaml ]; then T=flutter
+          elif [ -f gradlew ] || ls settings.gradle* build.gradle* >/dev/null 2>&1; then T=gradle
+          elif [ -f package.json ] && [ -d android ]; then T=capnative
+          else T=web; fi
+          echo "TYPE=$T" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - uses: subosito/flutter-action@v2
+        if: env.TYPE == 'flutter'
+        with: { channel: stable }
+      - name: Build APK
+        shell: bash
+        run: |
+          set -eo pipefail
+          build() {
+            cd "$ROOT"; echo "==> Project type: $TYPE"
+            case "$TYPE" in
+              flutter) flutter build apk --debug ;;
+              gradle) if [ -f gradlew ]; then chmod +x gradlew; ./gradlew assembleDebug --no-daemon; else gradle assembleDebug --no-daemon; fi ;;
+              capnative) npm install; npm run build || true; npx cap sync android || true
+                         cd android; chmod +x gradlew; ./gradlew assembleDebug --no-daemon ;;
+              web)
+                W=.
+                if [ -f package.json ]; then npm install; npm run build || true; [ -d dist ] && W=dist; [ -d build ] && W=build; fi
+                [ -f "$W/index.html" ] || { echo "ERROR: index.html paoa jayni"; exit 1; }
+                mkdir -p /tmp/cap/www; cp -r "$W"/. /tmp/cap/www/
+                cd /tmp/cap; npm init -y >/dev/null
+                npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+                npx cap init "$NAME" "$PKG" --web-dir=www
+                npx cap add android; npx cap sync android
+                cd android; chmod +x gradlew; ./gradlew assembleDebug --no-daemon ;;
+            esac
+            APK=$(find "$ROOT" /tmp/cap -name '*.apk' -path '*outputs*' 2>/dev/null | grep -i debug | head -1)
+            cp "$APK" "/tmp/app-$ID.apk"; echo "==> APK ready"
+          }
+          build 2>&1 | tee /tmp/build.log
+      - name: Publish result
+        if: always()
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          tail -n 120 /tmp/build.log > /tmp/notes.txt 2>/dev/null || echo "no log" > /tmp/notes.txt
+          if [ -f "/tmp/app-$ID.apk" ]; then
+            gh release create "job-$ID" "/tmp/app-$ID.apk" --title "OK $ID" --notes-file /tmp/notes.txt
+          else
+            gh release create "job-$ID" --title "FAILED $ID" --notes-file /tmp/notes.txt
+          fi
